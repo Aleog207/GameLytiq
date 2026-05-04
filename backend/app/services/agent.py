@@ -1,14 +1,14 @@
 """
-Async ReAct loop for Astromesh agents.
-Loads agent YAML, calls Claude via Anthropic async client, executes tool calls
-by dispatching to internal service functions directly (no HTTP self-call).
+ReAct loop para agentes Astromesh usando OpenAI.
+Carga el YAML del agente, llama a OpenAI con tool_calling,
+y ejecuta las herramientas directamente contra los servicios internos.
 """
 
 import json
 import uuid
 from pathlib import Path
 
-import anthropic
+import openai
 import yaml
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,7 +34,7 @@ def load_agent_yaml(agent_name: str) -> dict:
     path = _agents_dir() / f"{agent_name}.agent.yaml"
     if not path.exists():
         raise FileNotFoundError(f"Agent not found: {path}")
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 
@@ -42,125 +42,127 @@ def load_provider_yaml(provider_name: str) -> dict:
     path = _providers_dir() / f"{provider_name}.provider.yaml"
     if not path.exists():
         raise FileNotFoundError(f"Provider not found: {path}")
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 
 # ---------------------------------------------------------------------------
-# Tool dispatcher — calls internal service functions directly
+# Tool dispatcher
 # ---------------------------------------------------------------------------
 
-async def _dispatch_tool(
-    tool_name: str,
-    tool_input: dict,
-    db: AsyncSession,
-) -> str:
-    """Execute a tool call by routing to the matching internal service function."""
-
+async def _dispatch_tool(tool_name: str, tool_input: dict, db: AsyncSession) -> str:
     async def _serialize(result) -> str:
         if result is None:
             return json.dumps({"error": "not_found"})
         return result.model_dump_json(indent=2)
 
     if tool_name == "get_match_summary":
-        result = await internal_service.get_match_summary(
-            db, uuid.UUID(tool_input["match_id"])
-        )
+        result = await internal_service.get_match_summary(db, uuid.UUID(tool_input["match_id"]))
         return await _serialize(result)
 
     if tool_name == "get_player_performance":
-        result = await internal_service.get_player_performance(
-            db, uuid.UUID(tool_input["player_id"])
-        )
+        result = await internal_service.get_player_performance(db, uuid.UUID(tool_input["player_id"]))
         return await _serialize(result)
 
     if tool_name == "get_team_performance":
-        result = await internal_service.get_team_performance(
-            db, uuid.UUID(tool_input["team_id"])
-        )
+        result = await internal_service.get_team_performance(db, uuid.UUID(tool_input["team_id"]))
         return await _serialize(result)
 
     if tool_name == "get_player_match_history":
         limit = int(tool_input.get("limit", 10))
-        result = await internal_service.get_player_match_history(
-            db, uuid.UUID(tool_input["player_id"]), limit=limit
-        )
+        result = await internal_service.get_player_match_history(db, uuid.UUID(tool_input["player_id"]), limit=limit)
         return await _serialize(result)
 
     if tool_name == "get_team_match_history":
         limit = int(tool_input.get("limit", 10))
-        result = await internal_service.get_team_match_history(
-            db, uuid.UUID(tool_input["team_id"]), limit=limit
-        )
+        result = await internal_service.get_team_match_history(db, uuid.UUID(tool_input["team_id"]), limit=limit)
         return await _serialize(result)
 
     return json.dumps({"error": f"unknown_tool: {tool_name}"})
 
 
 # ---------------------------------------------------------------------------
-# ReAct loop
+# Convertir tools de formato YAML → formato OpenAI
 # ---------------------------------------------------------------------------
 
-def _build_anthropic_tools(agent_tools: list[dict]) -> list[dict]:
+def _build_openai_tools(agent_tools: list[dict]) -> list[dict]:
     return [
         {
-            "name": t["name"],
-            "description": t["description"].strip(),
-            "input_schema": t["input_schema"],
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"].strip(),
+                "parameters": t["input_schema"],
+            },
         }
         for t in agent_tools
     ]
 
 
-async def run_agent(
-    agent_name: str,
-    user_message: str,
-    db: AsyncSession,
-) -> str:
+# ---------------------------------------------------------------------------
+# ReAct loop — OpenAI
+# ---------------------------------------------------------------------------
+
+async def run_agent(agent_name: str, user_message: str, db: AsyncSession) -> str:
     """
-    Run an agent against a user message. Returns the final text response.
-    Raises ValueError if ANTHROPIC_API_KEY is not configured.
+    Ejecuta un agente con OpenAI tool calling.
+    Retorna el texto final del análisis.
     """
-    if not settings.ANTHROPIC_API_KEY:
-        raise ValueError("ANTHROPIC_API_KEY is not configured in .env")
+    if not settings.OPENAI_API_KEY:
+        raise ValueError("OPENAI_API_KEY no está configurada en .env")
 
     agent = load_agent_yaml(agent_name)
-    provider = load_provider_yaml(agent.get("provider", "anthropic"))
+    provider_name = agent.get("provider", "openai")
+    provider = load_provider_yaml(provider_name)
 
-    model = provider["config"]["model"]
+    model      = provider["config"].get("model", "gpt-4.1-nano")
     max_tokens = provider["config"].get("max_tokens", 4096)
+    temperature = provider["config"].get("temperature", 0.3)
 
-    client = anthropic.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
-    anthropic_tools = _build_anthropic_tools(agent.get("tools", []))
+    client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    openai_tools = _build_openai_tools(agent.get("tools", []))
 
-    messages: list[dict] = [{"role": "user", "content": user_message}]
+    messages: list[dict] = [
+        {"role": "system", "content": agent["system_prompt"]},
+        {"role": "user",   "content": user_message},
+    ]
 
     for _ in range(MAX_ITERATIONS):
-        response = await client.messages.create(
+        response = await client.chat.completions.create(
             model=model,
             max_tokens=max_tokens,
-            system=agent["system_prompt"],
-            tools=anthropic_tools,
+            temperature=temperature,
+            tools=openai_tools if openai_tools else openai.NOT_GIVEN,
             messages=messages,
         )
 
-        tool_uses = [b for b in response.content if b.type == "tool_use"]
-        text_parts = [b.text for b in response.content if b.type == "text"]
+        choice = response.choices[0]
+        msg = choice.message
 
-        messages.append({"role": "assistant", "content": response.content})
+        # Agrega la respuesta del asistente al historial
+        messages.append(msg.model_dump(exclude_none=True))
 
-        if response.stop_reason == "end_turn" or not tool_uses:
-            return "\n".join(text_parts)
+        # Sin tool calls → respuesta final
+        if not msg.tool_calls:
+            return msg.content or ""
 
-        tool_results = []
-        for tool_use in tool_uses:
-            result_content = await _dispatch_tool(tool_use.name, tool_use.input, db)
-            tool_results.append({
-                "type": "tool_result",
-                "tool_use_id": tool_use.id,
-                "content": result_content,
+        # Ejecutar cada tool call
+        for tool_call in msg.tool_calls:
+            try:
+                tool_input = json.loads(tool_call.function.arguments)
+            except json.JSONDecodeError:
+                tool_input = {}
+
+            result = await _dispatch_tool(tool_call.function.name, tool_input, db)
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": result,
             })
 
-        messages.append({"role": "user", "content": tool_results})
+        # Si el modelo quiere parar sin más tool calls
+        if choice.finish_reason == "stop":
+            return msg.content or ""
 
     return "Error: el agente no produjo una respuesta final tras el límite de iteraciones."

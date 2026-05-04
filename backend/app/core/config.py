@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 480  # 8 hours
 
     ANTHROPIC_API_KEY: str = ""
+    OPENAI_API_KEY: str = ""
     ASTROMESH_AGENTS_DIR: str = "../astromesh/config/agents"
     ASTROMESH_PROVIDERS_DIR: str = "../astromesh/config/providers"
 
