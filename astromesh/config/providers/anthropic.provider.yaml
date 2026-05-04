@@ -1,0 +1,7 @@
+name: anthropic
+type: anthropic
+config:
+  model: claude-sonnet-4-6
+  max_tokens: 4096
+  temperature: 0.3
+  api_key: "${ANTHROPIC_API_KEY}"
